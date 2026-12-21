@@ -1,0 +1,68 @@
+# Desktop simulator: the same dashboard drawn in an 800x480 window, as on the reTerminal E1002.
+# Fetches the same real data as the device.
+#   uvx --from esphome==2026.11.3 esphome run simulator.yaml
+# Each refresh also saves a BMP under .esphome/snapshots/tableau-maison-sim/.
+# To preview another day: faketime '2026-12-22 19:00:00' .esphome/build/tableau-maison-sim/.pioenvs/tableau-maison-sim/program
+
+substitutions:
+  # Window size as a multiple of the panel's 800x480. The window can also be resized by hand.
+  zoom: "2"
+
+packages:
+  dashboard: !include dashboard-common.yaml
+
+esphome:
+  name: tableau-maison-sim
+  includes:
+    - simulator.h
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: dash::zoom_window(${zoom}, 800, 480);
+        - script.execute: refresh
+        - script.wait: refresh
+        - snapshot.take: epaper
+
+host:
+
+logger:
+
+# On Linux, the host build only enables HTTPS when given a CA bundle.
+http_request:
+  ca_certificate_path: /etc/ssl/certs/ca-certificates.crt
+
+time:
+  - platform: host
+    id: sntp_time
+    timezone: Europe/Paris
+
+sensor:
+  - platform: template
+    id: battery_voltage
+    lambda: return 3.85;
+    update_interval: never
+  - platform: template
+    id: battery_level
+    lambda: return 70;
+    update_interval: never
+  - platform: template
+    id: wifi_rssi
+    lambda: return -71;
+    update_interval: never
+
+display:
+  - platform: sdl
+    id: epaper
+    dimensions:
+      width: 800
+      height: 480
+    update_interval: never
+    snapshot_key: SDLK_s
+    window_options:
+      resizable: true
+    lambda: |-
+      dash::PaperView paper(it);
+      paper.fill(COLOR_OFF);
+      [&](esphome::display::Display &it) {
+        ${draw_dashboard}
+      }(paper);

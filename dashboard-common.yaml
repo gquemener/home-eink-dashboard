@@ -1,0 +1,514 @@
+# Shared by the device (tableau-maison.yaml) and the desktop simulator (simulator.yaml).
+# Each of them must provide: time `sntp_time`, sensors `battery_voltage`, `battery_level` and `wifi_rssi`,
+# and a display `epaper` whose lambda runs ${draw_dashboard} on a dash::PaperView of the display.
+
+substitutions:
+  conso_prm: !secret conso_prm
+  conso_token: !secret conso_token
+  vigieau_commune: !secret vigieau_commune
+  vigieau_lat: !secret vigieau_lat
+  vigieau_lon: !secret vigieau_lon
+  # The screen layout. `it` is the display, with COLOR_ON as black ink, COLOR_OFF as white paper,
+  # and dash::RED, BLUE, YELLOW and GREEN for the panel's colored inks.
+  draw_dashboard: |-
+    auto now = id(sntp_time).now();
+
+    // Header
+    it.printf(20, 14, id(font_title), "%s %d %s", dash::WEEKDAYS_LONG[now.day_of_week - 1],
+              now.day_of_month, dash::MONTHS[now.month - 1]);
+    it.printf(780, 40, id(font_small), TextAlign::TOP_RIGHT, "mis à jour à %02d:%02d", now.hour, now.minute);
+    // Status, top right: Wi-Fi signal, then battery. Both sit on the line from y = 12 to 28.
+    const int status_y = 12, status_h = 16;
+    int status_left = 780;  // left edge of what is already drawn, moving leftwards
+    if (!std::isnan(id(battery_level).state)) {
+      const int percent = (int) id(battery_level).state;
+      const int x = 744, y = status_y, w = 32, h = status_h;
+      it.rectangle(x, y, w, h);
+      it.filled_rectangle(x + w, y + 4, 3, h - 8);
+      it.filled_rectangle(x + 2, y + 2, (w - 4) * percent / 100, h - 4, percent <= 20 ? dash::RED : COLOR_ON);
+      char text[8];
+      snprintf(text, sizeof(text), "%d %%", percent);
+      int tx, ty, tw, th;
+      it.get_text_bounds(x - 8, y + h / 2, text, id(font_small), TextAlign::CENTER_RIGHT, &tx, &ty, &tw, &th);
+      it.print(x - 8, y + h / 2, id(font_small), TextAlign::CENTER_RIGHT, text);
+      status_left = tx;
+    }
+    {
+      const float rssi = id(wifi_rssi).state;
+      const int right = status_left - 20;
+      if (std::isnan(rssi)) {
+        it.print(right, status_y + status_h / 2, id(font_small), dash::RED, TextAlign::CENTER_RIGHT, "pas de Wi-Fi");
+      } else {
+        const int level = dash::wifi_level(rssi);
+        const int bar_w = 4, bar_gap = 2, bars = 4;
+        const int x = right - (bars * bar_w + (bars - 1) * bar_gap);
+        const Color color = level <= 1 ? dash::RED : COLOR_ON;
+        for (int i = 0; i < bars; i++) {
+          const int bar_h = status_h * (i + 1) / bars;
+          const int bx = x + i * (bar_w + bar_gap), by = status_y + status_h - bar_h;
+          if (i < level)
+            it.filled_rectangle(bx, by, bar_w, bar_h, color);
+          else
+            it.rectangle(bx, by, bar_w, bar_h, color);
+        }
+        it.printf(x - 6, status_y + status_h / 2, id(font_small), TextAlign::CENTER_RIGHT, "%d dBm", (int) rssi);
+      }
+    }
+    it.horizontal_line(20, 64, 760);
+    it.vertical_line(490, 76, 390);
+
+    // Tempo color as an ink: blue and red days in their own color, white and unknown days in black.
+    auto tempo_ink = [](int code) -> Color { return code == 1 ? dash::BLUE : code == 3 ? dash::RED : COLOR_ON; };
+    auto tempo_name = [](int code) -> const char * {
+      return code == 1 ? "BLEU" : code == 2 ? "BLANC" : code == 3 ? "ROUGE" : "?";
+    };
+
+    // Today's Tempo color as a 24-hour dial, midnight on top: peak hours (6h–22h) solid, off-peak
+    // hours (22h–6h) dotted, as on the bars before. A white day keeps its peak hours unfilled.
+    {
+      const int code = id(tempo_today);
+      const Color ink = tempo_ink(code);
+      const int cx = 165, cy = 200, r_out = 100, r_in = 74;
+      const float pi = 3.14159265f;
+      for (int y = cy - r_out; y <= cy + r_out; y++) {
+        for (int x = cx - r_out; x <= cx + r_out; x++) {
+          const int dx = x - cx, dy = y - cy;
+          const float r = sqrtf(dx * dx + dy * dy);
+          if (r > r_out + 0.5f || r < r_in - 0.5f)
+            continue;
+          float hour = atan2f(dx, -dy) * 12 / pi;
+          if (hour < 0)
+            hour += 24;
+          // A thin paper gap where peak and off-peak hours meet.
+          const float gap = std::min(fabsf(hour - 6), fabsf(hour - 22)) * pi / 12 * r;
+          if (gap < 2)
+            continue;
+          const bool edge = r > r_out - 1.5f || r < r_in + 1.5f;
+          const bool off_peak = hour >= 22 || hour < 6;
+          bool inked;
+          if (code == 0)
+            inked = edge;
+          else if (off_peak)
+            inked = edge || (x + y) % 2 == 0;
+          else
+            inked = code == 2 ? edge || r > r_out - 2.5f || r < r_in + 2.5f : true;
+          if (inked)
+            it.draw_pixel_at(x, y, ink);
+        }
+      }
+      const int labels[] = {0, 6, 12, 18, 22};
+      for (int hour : labels) {
+        const float angle = hour * pi / 12, r = r_out + 15;
+        it.printf(cx + (int) (r * sinf(angle)), cy - (int) (r * cosf(angle)), id(font_small), TextAlign::CENTER,
+                  "%dh", hour);
+      }
+      if (code == 0) {
+        it.print(cx, cy, id(font_body), TextAlign::CENTER, "pas encore connu");
+      } else {
+        it.print(cx, cy - 10, id(font_big), ink, TextAlign::CENTER, tempo_name(code));
+        it.print(cx, cy + 20, id(font_small), TextAlign::CENTER, "aujourd'hui");
+      }
+    }
+
+    // Tomorrow, beside the dial.
+    {
+      const int x = 340, y = 112, w = 130, h = 44, code = id(tempo_tomorrow);
+      it.print(x, y - 22, id(font_small), "Demain");
+      if (code == 1 || code == 3) {
+        it.filled_rectangle(x, y, w, h, tempo_ink(code));
+        it.print(x + w / 2, y + h / 2, id(font_section), COLOR_OFF, TextAlign::CENTER, tempo_name(code));
+      } else if (code == 2) {
+        it.rectangle(x, y, w, h);
+        it.rectangle(x + 1, y + 1, w - 2, h - 2);
+        it.print(x + w / 2, y + h / 2, id(font_section), TextAlign::CENTER, tempo_name(code));
+      } else {
+        it.rectangle(x, y, w, h);
+        it.print(x + w / 2, y + h / 2, id(font_small), TextAlign::CENTER, "pas encore connu");
+      }
+      if (id(tempo_red_days_left) >= 0) {
+        it.print(x, y + h + 16, id(font_small), "Rouges restants");
+        it.printf(x, y + h + 36, id(font_body), "%d / 22", id(tempo_red_days_left));
+      }
+    }
+
+    // Average daily consumption, in Wh, over the days from `first` to `last` days from today; -1 when unknown.
+    auto average_wh = [&](int first, int last) -> int {
+      int total = 0, known = 0;
+      for (int i = first; i <= last; i++) {
+        auto found = id(conso_wh).find(dash::iso_date(dash::shift_days(now, i)));
+        if (found != id(conso_wh).end()) {
+          total += found->second;
+          known++;
+        }
+      }
+      return known == 0 ? -1 : total / known;
+    };
+
+    // Consumption of the last 7 days: one tile per day, in that day's Tempo color.
+    {
+      it.print(20, 350, id(font_small), "7 derniers jours · kWh");
+      const int tile_w = 60, tile_h = 56, gap = 6, x0 = 20, y = 372;
+      for (int i = 0; i < 7; i++) {
+        auto day = dash::shift_days(now, i - 7);
+        const std::string date = dash::iso_date(day);
+        auto found = id(conso_wh).find(date);
+        auto color = id(tempo_days).find(date);
+        const int code = color == id(tempo_days).end() ? 0 : color->second;
+        const int x = x0 + i * (tile_w + gap);
+        Color text = COLOR_ON;
+        if (code == 1 || code == 3) {
+          it.filled_rectangle(x, y, tile_w, tile_h, tempo_ink(code));
+          text = COLOR_OFF;
+        } else {
+          it.rectangle(x, y, tile_w, tile_h);
+          if (code == 2)
+            it.rectangle(x + 1, y + 1, tile_w - 2, tile_h - 2);
+        }
+        it.print(x + tile_w / 2, y + 14, id(font_small), text, TextAlign::CENTER, dash::WEEKDAYS_SHORT[day.day_of_week - 1]);
+        if (found == id(conso_wh).end())
+          it.print(x + tile_w / 2, y + 38, id(font_tile), text, TextAlign::CENTER, "–");
+        else
+          it.printf(x + tile_w / 2, y + 38, id(font_tile), text, TextAlign::CENTER, "%.1f", found->second / 1000.0);
+      }
+
+      // The week's average, and how it compares with the same week a year ago (52 weeks back, so the
+      // weekdays line up): a red arrow up when more, a green arrow down when less.
+      const int week = average_wh(-7, -1), year_ago = average_wh(-364 - 7, -364 - 1);
+      const int line_y = 444;
+      if (week < 0) {
+        it.print(20, line_y, id(font_small), TextAlign::CENTER_LEFT, "Données Enedis indisponibles");
+      } else {
+        int tx, ty, tw, th;
+        char text[40];
+        snprintf(text, sizeof(text), "Moyenne %.1f kWh/jour", week / 1000.0);
+        it.get_text_bounds(20, line_y, text, id(font_small), TextAlign::CENTER_LEFT, &tx, &ty, &tw, &th);
+        it.print(20, line_y, id(font_small), TextAlign::CENTER_LEFT, text);
+        if (year_ago > 0) {
+          const int percent = (int) lroundf(100.0f * (week - year_ago) / year_ago);
+          const int ax = tx + tw + 16;
+          if (percent > 0)
+            it.filled_triangle(ax, line_y + 5, ax + 12, line_y + 5, ax + 6, line_y - 6, dash::RED);
+          else if (percent < 0)
+            it.filled_triangle(ax, line_y - 5, ax + 12, line_y - 5, ax + 6, line_y + 6, dash::GREEN);
+          else
+            it.filled_rectangle(ax, line_y - 1, 12, 3);
+          it.printf(ax + 18, line_y, id(font_small), TextAlign::CENTER_LEFT, "%d %% vs l'an dernier", abs(percent));
+        }
+      }
+    }
+    // Trash collection
+    it.print(510, 80, id(font_section), "Poubelles");
+    // Collection happens early in the morning: past 11:00 (the 11:30 and 19:00 refreshes), today's bins are gone.
+    const char *trash_today = now.hour < 11 ? dash::trash_on(now) : nullptr;
+    const char *trash_tomorrow = dash::trash_on(dash::shift_days(now, 1));
+    if (trash_tomorrow || trash_today) {
+      // A red box that cannot be missed: the evening before (bins go out then), and the morning of
+      // the collection (the 7:00 refresh) in case they were forgotten. The evening one wins if both apply.
+      const char *bins = trash_tomorrow ? trash_tomorrow : trash_today;
+      const int x = 510, y = 114, w = 270, h = 84;
+      it.filled_rectangle(x, y, w, h, dash::RED);
+      // Household waste pickups are limited per year, so that bin only goes out when full.
+      it.printf(x + w / 2, y + 10, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "À SORTIR CE %s%s",
+                trash_tomorrow ? "SOIR" : "MATIN", bins == ORDURES ? " (SI BESOIN)" : "");
+      // The biggest font that fits the box.
+      int tx, ty, tw, th;
+      it.get_text_bounds(0, 0, bins, id(font_big), TextAlign::TOP_LEFT, &tx, &ty, &tw, &th);
+      auto *font = tw <= w - 16 ? id(font_big) : id(font_section);
+      it.print(x + w / 2, y + 54, font, COLOR_OFF, TextAlign::CENTER, bins);
+    } else {
+      // Next collection of each bin, soonest first.
+      struct Next {
+        const char *bins;
+        int days;  // from today; 0 when not in the schedule
+      } next[] = {{EMBALLAGES, 0}, {ORDURES, 0}};
+      for (auto &n : next) {
+        for (int days = 1; days <= 400 && n.days == 0; days++) {
+          if (dash::trash_on(dash::shift_days(now, days)) == n.bins)
+            n.days = days;
+        }
+      }
+      if (next[1].days != 0 && (next[0].days == 0 || next[1].days < next[0].days))
+        std::swap(next[0], next[1]);
+      for (int i = 0; i < 2; i++) {
+        const int y = 114 + i * 50;
+        it.print(510, y, id(font_small), next[i].bins);
+        if (next[i].days == 0) {
+          it.print(510, y + 18, id(font_body), "date inconnue");
+        } else {
+          auto day = dash::shift_days(now, next[i].days);
+          it.printf(510, y + 18, id(font_body), "%s %d %s", dash::WEEKDAYS_LONG[day.day_of_week - 1],
+                    day.day_of_month, dash::MONTHS[day.month - 1]);
+        }
+      }
+    }
+
+    // Water restrictions ordered by the préfecture (VigiEau), for tap water at home.
+    {
+      const int x = 510, w = 270, level = id(water_level);
+      it.print(x, 262, id(font_section), "Restrictions d'eau");
+      const int y = 296, h = 40;
+      static const char *const LEVELS[] = {"AUCUNE", "VIGILANCE", "ALERTE", "ALERTE RENFORCÉE", "CRISE"};
+      if (level < 0) {
+        it.rectangle(x, y, w, h);
+        it.print(x + w / 2, y + h / 2, id(font_body), TextAlign::CENTER, "inconnues");
+      } else {
+        // Green when there is none, yellow for the milder levels, red once uses are banned outright.
+        const Color fill = level == 0 ? dash::GREEN : level <= 2 ? dash::YELLOW : dash::RED;
+        const Color text = level == 1 || level == 2 ? COLOR_ON : COLOR_OFF;
+        it.filled_rectangle(x, y, w, h, fill);
+        it.print(x + w / 2, y + h / 2, id(font_section), text, TextAlign::CENTER, LEVELS[level]);
+      }
+      // The four levels as a gauge, filled up to the current one.
+      for (int i = 0; i < 4; i++) {
+        const int seg_w = (w - 3 * 4) / 4, sx = x + i * (seg_w + 4), sy = y + h + 6;
+        if (i < level)
+          it.filled_rectangle(sx, sy, seg_w, 8, i < 2 ? dash::YELLOW : dash::RED);
+        else
+          it.rectangle(sx, sy, seg_w, 8);
+      }
+      if (level > 0) {
+        int year, month, day;
+        if (sscanf(id(water_until).c_str(), "%d-%d-%d", &year, &month, &day) == 3)
+          it.printf(x, y + h + 22, id(font_small), "jusqu'au %d %s", day, dash::MONTHS[month - 1]);
+        std::string uses;
+        static const char *const USES[] = {"arrosage", "lavage", "piscines"};
+        for (int i = 0; i < 3; i++) {
+          if (id(water_uses) & (1 << i))
+            uses += std::string(uses.empty() ? "" : " · ") + USES[i];
+        }
+        if (!uses.empty())
+          it.print(x, y + h + 42, id(font_small), uses.c_str());
+      }
+    }
+
+    if (dash::trash_schedule_expired(now)) {
+      it.print(510, 448, id(font_small), dash::RED, "Calendrier expiré : à mettre à jour");
+    }
+
+esphome:
+  includes:
+    - trash_schedule.h
+    - dashboard.h
+
+json:
+
+http_request:
+  timeout: 15s
+
+globals:
+  - id: conso_wh
+    type: std::map<std::string, int>
+  # Tempo color code (1 bleu, 2 blanc, 3 rouge) of the past days, by "YYYY-MM-DD".
+  - id: tempo_days
+    type: std::map<std::string, int>
+  - id: tempo_today
+    type: int
+    initial_value: "0"
+  - id: tempo_tomorrow
+    type: int
+    initial_value: "0"
+  - id: tempo_red_days_left
+    type: int
+    initial_value: "-1"
+  # VigiEau: restriction level (-1 unknown, 0 none, 1 vigilance, 2 alerte, 3 alerte renforcée, 4 crise),
+  # the order's end date "YYYY-MM-DD", and the household uses it restricts (bits: watering, washing, pools).
+  - id: water_level
+    type: int
+    initial_value: "-1"
+  - id: water_until
+    type: std::string
+  - id: water_uses
+    type: int
+    initial_value: "0"
+
+script:
+  - id: refresh
+    then:
+      - http_request.get:
+          url: !lambda |-
+            auto now = id(sntp_time).now();
+            // Enedis "Mesure synchrone V2" through Conso API; dateFin is exclusive.
+            return "https://conso.boris.sh/api/consommation_quotidienne?pointId=${conso_prm}&dateDebut=" +
+                   dash::iso_date(dash::shift_days(now, -7)) + "&dateFin=" + dash::iso_date(now);
+          request_headers:
+            Authorization: "Bearer ${conso_token}"
+            Accept: "application/json"
+            User-Agent: "eink-dashboard"
+          capture_response: true
+          max_response_buffer_size: 8192
+
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("conso", "HTTP %d: %s", response->status_code, body.c_str());
+                    return;
+                  }
+                  // {"grandeur": [{"unite": "Wh", "points": [{"v": "9271", "d": "2026-04-01"}, ...]}]}
+                  // "v" is a string, or null when Enedis has no reading for that day.
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    for (JsonObject grandeur : root["grandeur"].as<JsonArray>()) {
+                      for (JsonObject point : grandeur["points"].as<JsonArray>()) {
+                        const char *value = point["v"];
+                        const char *date = point["d"];
+                        if (value != nullptr && date != nullptr)
+                          id(conso_wh)[std::string(date).substr(0, 10)] = atoi(value);
+                      }
+                    }
+                    return true;
+                  });
+      - http_request.get:
+          url: !lambda |-
+            auto now = id(sntp_time).now();
+            // The same week 52 weeks ago, to compare with.
+            return "https://conso.boris.sh/api/consommation_quotidienne?pointId=${conso_prm}&dateDebut=" +
+                   dash::iso_date(dash::shift_days(now, -364 - 7)) + "&dateFin=" + dash::iso_date(dash::shift_days(now, -364));
+          request_headers:
+            Authorization: "Bearer ${conso_token}"
+            Accept: "application/json"
+            User-Agent: "eink-dashboard"
+          capture_response: true
+          max_response_buffer_size: 8192
+
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("conso", "HTTP %d: %s", response->status_code, body.c_str());
+                    return;
+                  }
+                  // {"grandeur": [{"unite": "Wh", "points": [{"v": "9271", "d": "2026-04-01"}, ...]}]}
+                  // "v" is a string, or null when Enedis has no reading for that day.
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    for (JsonObject grandeur : root["grandeur"].as<JsonArray>()) {
+                      for (JsonObject point : grandeur["points"].as<JsonArray>()) {
+                        const char *value = point["v"];
+                        const char *date = point["d"];
+                        if (value != nullptr && date != nullptr)
+                          id(conso_wh)[std::string(date).substr(0, 10)] = atoi(value);
+                      }
+                    }
+                    return true;
+                  });
+      - http_request.get:
+          url: !lambda |-
+            auto now = id(sntp_time).now();
+            std::string url = "https://www.api-couleur-tempo.fr/api/joursTempo?";
+            for (int i = -7; i < 0; i++)
+              url += "dateJour%5B%5D=" + dash::iso_date(dash::shift_days(now, i)) + (i < -1 ? "&" : "");
+            return url;
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  // [{"dateJour": "2026-12-12", "codeJour": 2, ...}, ...]
+                  JsonDocument doc = json::parse_json(body);
+                  for (JsonObject day : doc.as<JsonArray>()) {
+                    const char *date = day["dateJour"];
+                    if (date != nullptr)
+                      id(tempo_days)[date] = day["codeJour"] | 0;
+                  }
+      - http_request.get:
+          url: https://www.api-couleur-tempo.fr/api/jourTempo/today
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    id(tempo_today) = root["codeJour"] | 0;
+                    return true;
+                  });
+      - http_request.get:
+          url: https://www.api-couleur-tempo.fr/api/jourTempo/tomorrow
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    id(tempo_tomorrow) = root["codeJour"] | 0;
+                    return true;
+                  });
+      - http_request.get:
+          url: https://www.api-couleur-tempo.fr/api/stats
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    id(tempo_red_days_left) = root["joursRougesRestants"] | -1;
+                    return true;
+                  });
+      - http_request.get:
+          # Zones that cover the commune, for a household on tap water (AEP); [] when nothing is restricted.
+          url: "https://api.vigieau.gouv.fr/api/zones?lon=${vigieau_lon}&lat=${vigieau_lat}&commune=${vigieau_commune}&profil=particulier&zoneType=AEP"
+          request_headers:
+            User-Agent: "eink-dashboard"
+          capture_response: true
+          # About 6 KB with an order in force; the uses' descriptions are free text and can be long.
+          max_response_buffer_size: 32768
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("vigieau", "HTTP %d: %s", response->status_code, body.c_str());
+                    return;
+                  }
+                  // [{"niveauGravite": "alerte_renforcee", "arrete": {"dateFinValidite": "2027-01-16T00:00:00.000Z"},
+                  //   "usages": [{"thematique": "Arroser", ...}, ...]}, ...]
+                  JsonDocument doc = json::parse_json(body);
+                  if (!doc.is<JsonArray>())
+                    return;
+                  int level = 0, uses = 0;
+                  std::string until;
+                  for (JsonObject zone : doc.as<JsonArray>()) {
+                    const std::string gravity = zone["niveauGravite"] | "";
+                    const int zone_level = gravity == "vigilance" ? 1 : gravity == "alerte" ? 2
+                                         : gravity == "alerte_renforcee" ? 3 : gravity == "crise" ? 4 : 0;
+                    if (zone_level < level)
+                      continue;
+                    level = zone_level;
+                    const char *end = zone["arrete"]["dateFinValidite"];
+                    until = end == nullptr ? "" : std::string(end).substr(0, 10);
+                    for (JsonObject usage : zone["usages"].as<JsonArray>()) {
+                      const std::string theme = usage["thematique"] | "";
+                      if (theme == "Arroser")
+                        uses |= 1;
+                      else if (theme == "Nettoyer")
+                        uses |= 2;
+                      else if (theme == "Remplir ou vidanger")
+                        uses |= 4;
+                    }
+                  }
+                  id(water_level) = level;
+                  id(water_until) = until;
+                  id(water_uses) = uses;
+      - component.update: battery_voltage
+      - component.update: battery_level
+      - component.update: wifi_rssi
+      - component.update: epaper
+
+font:
+  - file: "gfonts://Inter@700"
+    id: font_title
+    size: 34
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@700"
+    id: font_section
+    size: 24
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@700"
+    id: font_big
+    size: 30
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@700"
+    id: font_tile
+    size: 20
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@400"
+    id: font_body
+    size: 22
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Inter@400"
+    id: font_small
+    size: 16
+    glyphsets: [GF_Latin_Core]

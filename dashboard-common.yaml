@@ -70,6 +70,17 @@ substitutions:
       const Color ink = tempo_ink(code);
       const int cx = 165, cy = 200, r_out = 100, r_in = 74;
       const float pi = 3.14159265f;
+      // "HC" and "HP" sit in the ring itself, at midnight and noon where it runs level, each in a paper
+      // window between the ring's outlines. On a blue or red day the solid peak hours need no window:
+      // their label is printed in paper instead.
+      const bool solid_peak = code == 1 || code == 3;
+      const int mid_r = (r_out + r_in) / 2;
+      int hc_x, hc_y, hc_w, hc_h, hp_x, hp_y, hp_w, hp_h;
+      it.get_text_bounds(cx, cy - mid_r, "HC", id(font_tile), TextAlign::CENTER, &hc_x, &hc_y, &hc_w, &hc_h);
+      it.get_text_bounds(cx, cy + mid_r, "HP", id(font_tile), TextAlign::CENTER, &hp_x, &hp_y, &hp_w, &hp_h);
+      auto in_window = [](int x, int y, int bx, int by, int bw, int bh) {
+        return x >= bx - 4 && x < bx + bw + 4 && y >= by - 2 && y < by + bh + 2;
+      };
       for (int y = cy - r_out; y <= cy + r_out; y++) {
         for (int x = cx - r_out; x <= cx + r_out; x++) {
           const int dx = x - cx, dy = y - cy;
@@ -84,6 +95,9 @@ substitutions:
           if (gap < 2)
             continue;
           const bool edge = r > r_out - 1.5f || r < r_in + 1.5f;
+          if (!edge && (in_window(x, y, hc_x, hc_y, hc_w, hc_h) ||
+                        (!solid_peak && in_window(x, y, hp_x, hp_y, hp_w, hp_h))))
+            continue;
           const bool off_peak = hour >= 22 || hour < 6;
           bool inked;
           if (code == 0)
@@ -96,6 +110,8 @@ substitutions:
             it.draw_pixel_at(x, y, ink);
         }
       }
+      it.print(cx, cy - mid_r, id(font_tile), ink, TextAlign::CENTER, "HC");
+      it.print(cx, cy + mid_r, id(font_tile), solid_peak ? COLOR_OFF : COLOR_ON, TextAlign::CENTER, "HP");
       const int labels[] = {0, 6, 12, 18, 22};
       for (int hour : labels) {
         const float angle = hour * pi / 12, r = r_out + 15;
